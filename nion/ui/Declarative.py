@@ -1341,6 +1341,112 @@ def construct_margins(d: UIDescription) -> UIMargins:
         margins.right = margin_right
     return margins
 
+class ItemConnector:
+    def __init__(self,
+            ui: UserInterface.UserInterface,
+            window: Window.Window,
+            container_widget: UserInterface.BoxWidget | UserInterface.StackWidget,
+            handler: HandlerLike,
+            container: typing.Any,
+            item_component_id: str,
+            is_column: bool,
+            spacing: int | None) -> None:
+        self.ui = ui
+        self.window = window
+        self.container_widget = container_widget
+        self.handler = handler
+        self.container = container
+        self.item_component_id = item_component_id
+        self.is_column = is_column
+        self.spacing = spacing or 0
+
+    def adjust_spacing(self) -> None:
+        if not self.spacing or not self.container_widget.children:
+            return
+        last_child = self.container_widget.children[-1]
+        for wrapper in self.container_widget.children:
+            assert isinstance(wrapper, UserInterface.BoxWidget)
+
+            if wrapper is not last_child:
+                if len(wrapper.children) == 1:
+                    wrapper.add_spacing(self.spacing)
+            else:
+                if len(wrapper.children) == 2:
+                    wrapper.remove(wrapper.children[-1])
+
+    def resolve_component(self,item: typing.Any) -> tuple[str, UIDescription]:
+        """
+        First it checks whether the current handler responds to `get_resource` and calls it with the `item_component_id` to
+        establish a component. If not successful, it checks whether the `resources` map is defined on the current handler
+        and looks up the `item_component_id`. If either of those succeed, it establishes the `component_id` and
+        `component_content` from established component. Otherwise, it uses the `item_component_id` as the `component_id`
+        and continues.
+        """
+        component = None
+        if callable(getattr(self.handler, "get_resource", None)):
+            component = self.handler.get_resource(self.item_component_id,item=item,container=self.container)
+        component = component or getattr(self.handler, "resources", {}).get(self.item_component_id)
+
+        if component:
+            assert component.get("type") == "component"
+            component_id = component.get("component_id",self.item_component_id)
+            component_content = component.get("content")
+        else:
+            component_id = self.item_component_id
+            component_content = None
+
+        assert component_id == self.item_component_id
+        return component_id, component_content
+
+    def create_item_widget(self, item: typing.Any) -> UserInterface.Widget:
+        """
+        Calls `create_handler` with the established `component_id`, `container`, and `item`. If the handler defines a `ui_view`,
+        that is used as the `component_content`; otherwise the `component_content` established earlier is used.
+        """
+        component_id, component_content = self.resolve_component(item)
+
+        assert callable(getattr(self.handler, "create_handler", None))
+        # create the handler first, but don't initialize it.
+        component_handler = self.handler.create_handler(component_id=component_id, item=item, container=self.container)
+        if component_handler:
+            component_handler._closer = Closer()
+            self.handler._closer.push_closeable(component_handler)
+            component_content = getattr(component_handler, "ui_view", component_content)
+
+        assert component_content, f"missing component content {component_id=}"
+        finishes: _FinishesListType = []
+        widget = construct(self.ui, self.window, component_content, component_handler, finishes)
+        # since the handler is custom to the widget, make a way to retrieve it from the widget
+        setattr(widget, "handler", component_handler)
+
+        for finish in finishes:
+            finish()
+
+        component_handler._event_loop = self.window.event_loop
+        if callable(getattr(component_handler, "init_handler", None)):
+            component_handler.init_handler()
+
+        return widget
+
+    def create_wrapper_widget(self) -> UserInterface.BoxWidget:
+        if self.is_column:
+            return self.ui.create_column_widget()
+        return self.ui.create_row_widget()
+
+    def insert_item(self, index: int, item: typing.Any) -> None:
+        widget = self.create_item_widget(item)
+        wrapper = self.create_wrapper_widget()
+        wrapper.add(widget)
+        self.container_widget.insert(wrapper, index)
+        self.adjust_spacing()
+
+    def remove_item( self, index: int) -> None:
+        wrapper = self.container_widget.children[index]
+        assert isinstance(wrapper, UserInterface.BoxWidget)
+        widget = wrapper.children[0]
+        self.handler._closer.pop_closeable( getattr(widget, "handler"))
+        self.container_widget.remove(wrapper)
+        self.adjust_spacing()
 
 # to properly type the container widget needs more work. substitute typing.Any for now.
 def connect_items(ui: UserInterface.UserInterface, window: Window.Window, container_widget: UserInterface.BoxWidget | UserInterface.StackWidget,
@@ -1366,94 +1472,28 @@ def connect_items(ui: UserInterface.UserInterface, window: Window.Window, contai
     to respond to the `item_component_id`.
     """
     assert window is not None
+    # the _closer should have been set on the handler, even if no close method is present. insert_item makes this
+    # assumption so that subcomponents have a path by which to get closed.
+    assert getattr(handler, "_closer")
+
     items_parts = items.split('.')
     container: typing.Any = handler
     for items_part in items_parts[:-1]:
         container = getattr(container, items_part.strip())
     items_key = items_parts[-1]
 
-    # the _closer should have been set on the handler, even if no close method is present. insert_item makes this
-    # assumption so that subcomponents have a path by which to get closed.
-    assert getattr(handler, "_closer")
-
-    used_spacing = spacing or 0
-
-    def adjust_spacing() -> None:
-        # Keep one trailing spacer in each wrapper except the last one:
-        # non-last wrappers should be [item, spacer], while the last is [item].
-        if used_spacing and container_widget.children:
-            last_child = container_widget.children[-1]
-            for item_wrapper_widget in container_widget.children:
-                assert isinstance(item_wrapper_widget, UserInterface.BoxWidget)
-                if item_wrapper_widget != last_child:
-                    if len(item_wrapper_widget.children) == 1:
-                        item_wrapper_widget.add_spacing(used_spacing)
-                else:
-                    if len(item_wrapper_widget.children) == 2:
-                        item_wrapper_widget.remove(item_wrapper_widget.children[-1])
-
-    def insert_item(index: int, item: typing.Any) -> None:
-        # Wrap each item in its own row/column wrapper so spacing can be toggled independently.
-        item_widget = None
-        component_id: typing.Optional[str]
-        component_content: typing.Optional[UIDescription] = None
-        component = None
-        if callable(getattr(handler, "get_resource", None)):
-            component = getattr(handler, "get_resource")(item_component_id, item=item, container=container)
-        component = component or getattr(handler, "resources", dict()).get(item_component_id)
-        if component:
-            assert component.get("type") == "component"
-            # the component will have a content portion, which is a widget description. component events are
-            # ignored in this case.
-            component_id = component.get("component_id", item_component_id)
-            component_content = component.get("content")
-        else:
-            component_id = item_component_id
-        if component_id:
-            assert component_id == item_component_id
-            assert callable(getattr(handler, "create_handler", None))
-            # create the handler first, but don't initialize it.
-            component_handler = getattr(handler, "create_handler")(component_id=component_id, item=item, container=container)
-            # make and attach closer for the component handler and link it to the container handler.
-            if component_handler:
-                component_handler._closer = Closer()
-                getattr(handler, "_closer").push_closeable(component_handler)
-                component_content = getattr(component_handler, "ui_view", component_content)
-            assert component_content, f"missing component content {component_id=}"
-            item_finishes: _FinishesListType = list()
-            # now construct the widget
-            item_widget = construct(ui, window, component_content, component_handler, item_finishes)
-            # since the handler is custom to the widget, make a way to retrieve it from the widget
-            setattr(item_widget, "handler", component_handler)
-            for finish in item_finishes:
-                finish()
-            component_handler._event_loop = window.event_loop
-            if callable(getattr(component_handler, "init_handler", None)):
-                component_handler.init_handler()
-        if not is_column:
-            item_wrapper_widget = ui.create_row_widget()
-        else:
-            item_wrapper_widget = ui.create_column_widget()
-        if item_widget:
-            item_wrapper_widget.add(item_widget)
-        container_widget.insert(item_wrapper_widget, index)
-        adjust_spacing()
+    connector = ItemConnector(ui, window, container_widget, handler, container, item_component_id, is_column, spacing)
 
     def row_item_inserted(key: str, value: typing.Any, before_index: int) -> None:
         if key == items_key:
-            insert_item(before_index, value)
+            connector.insert_item(before_index, value)
 
     def row_item_removed(key: str, value: typing.Any, before_index: int) -> None:
          if key == items_key:
-            item_widget = container_widget.children[before_index]
-            assert isinstance(item_widget, UserInterface.BoxWidget)
-            item_widget_first_child = item_widget.children[0]
-            getattr(handler, "_closer").pop_closeable(getattr(item_widget_first_child, "handler"))
-            container_widget.remove(item_widget)
-            adjust_spacing()
+             connector.remove_item(before_index)
 
     for item in getattr(container, items_key):
-        insert_item(len(container_widget.children), item)
+        connector.insert_item(len(container_widget.children), item)
 
     getattr(handler, "_closer").push_closeable(container.item_inserted_event.listen(row_item_inserted))
     getattr(handler, "_closer").push_closeable(container.item_removed_event.listen(row_item_removed))
